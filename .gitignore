@@ -1,0 +1,24 @@
+# Virtualenv, caches, temp
+.venv-minisgl/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Experiment outputs, datasets, working dirs
+runs/
+data/
+bfcl_work/
+
+# Nested third-party git repos (managed in their own repo)
+external/
+
+# Large/binary artifacts & generated figures
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.npz
+*.npy
+*.log
+paper_figures/*.png
+paper_figures/*.pdf
