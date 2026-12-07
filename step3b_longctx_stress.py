@@ -131,12 +131,25 @@ def parse_compact_events_detailed(debug_dir: Path) -> dict[str, Any]:
     return {
         "num_compactions": len(events),
         "compact_backends": backends,
-        "zero_kv_copy_events": backends.get("zero_kv_copy_page_table", 0),
+        "zero_kv_copy_events": sum(
+            v for k, v in backends.items() if k.startswith("zero_kv_copy_page_table")
+        ),
         "mean_old_physical_cached_len": sum(old_len) / len(old_len) if old_len else 0.0,
         "peak_old_physical_cached_len": max(old_len) if old_len else 0.0,
         "mean_new_physical_cached_len": sum(new_len) / len(new_len) if new_len else 0.0,
         "total_needed_new_pages": needed,
         "est_kv_copied_mb": (needed * QWEN3_8B_KV_BYTES_PER_TOK) / (1024.0 * 1024.0),
+        "mean_page16_bloat": (
+            sum(_vals("page16_bloat")) / len(_vals("page16_bloat"))
+            if _vals("page16_bloat")
+            else 0.0
+        ),
+        "max_page16_bloat": max(_vals("page16_bloat")) if _vals("page16_bloat") else 0.0,
+        "mean_page32_bloat": (
+            sum(_vals("page32_bloat")) / len(_vals("page32_bloat"))
+            if _vals("page32_bloat")
+            else 0.0
+        ),
         "select_gpu_ms": {
             "mean": sum(sel) / len(sel) if sel else 0.0,
             "p50": _percentile(sel, 50),

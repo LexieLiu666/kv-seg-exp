@@ -234,7 +234,7 @@ def run_live_gpu_page16_acceptance(gpu: str, port: int) -> None:
                 port=port,
                 eviction_plan="page16_flat_sys_stageq-2048",
                 zero_kv_copy=True,
-                memory_ratio=0.75,
+                memory_ratio=0.92,
                 max_running_requests=8,
                 cuda_graph_max_bs=8,
                 max_seq_len=32768,
@@ -247,7 +247,9 @@ def run_live_gpu_page16_acceptance(gpu: str, port: int) -> None:
             )
 
             async def _run_ab() -> dict:
-                client = AsyncOpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="EMPTY")
+                client = AsyncOpenAI(
+                    base_url=f"http://127.0.0.1:{port}/v1", api_key="EMPTY", max_retries=0
+                )
                 models = await client.models.list()
                 mid = models.data[0].id
                 # Run 4 concurrent sessions sharing the physical page_size=16 pool so
