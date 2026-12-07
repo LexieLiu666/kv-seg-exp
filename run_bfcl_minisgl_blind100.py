@@ -64,7 +64,7 @@ def main() -> None:
         eff_conc = args.concurrency
     else:
         eff_conc = 1 if plan_name in {"none", "identity"} or plan_name.startswith("rkv") else 2
-    eff_mem_ratio = 0.78
+    eff_mem_ratio = 0.94
     plan_dir = args.out / f"{plan_name}_{split_tag}_c{eff_conc}" if (args.concurrency > 0 or args.task_ids_file is not None) else args.out / f"{plan_name}_blind100"
     dbg = plan_dir / "compact_debug"
     log = plan_dir / "server.log"
@@ -83,13 +83,14 @@ def main() -> None:
             eviction_plan=plan_name,
             zero_kv_copy=True,
             memory_ratio=eff_mem_ratio,
-            max_running_requests=max(eff_conc + 4, 8),
-            cuda_graph_max_bs=max(eff_conc, 8),
+            max_running_requests=4,
+            cuda_graph_max_bs=2,
             max_seq_len=52000,
             max_extend_length=52000,
-            prefill_chunk_size=0,
+            prefill_chunk_size=4096,
             compact_interval=128,
             compact_after_prefill=True,
+            compact_aware_kv_reserve=(plan_name not in {"none", "identity"}),
             debug_dir=dbg,
             log_path=log,
         )

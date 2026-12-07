@@ -183,6 +183,7 @@ def launch_server(
     semseg_debug_jsonl: Path | None = None,
     max_extend_length: int | None = None,
     prefill_chunk_size: int = 0,
+    compact_aware_kv_reserve: bool = False,
 ) -> subprocess.Popen[str]:
     debug_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,6 +224,7 @@ def launch_server(
         "--compact-interval",
         str(compact_interval),
         "--compact-after-prefill" if compact_after_prefill else "--no-compact-after-prefill",
+        *(["--compact-aware-kv-reserve"] if compact_aware_kv_reserve else []),
         "--compact-debug-jsonl",
         "--compact-debug-dir",
         str(debug_dir),

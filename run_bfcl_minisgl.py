@@ -361,7 +361,7 @@ def main() -> None:
         log = plan_dir / "server.log"
         proc = None
         eff_conc = 1 if (plan_name == "identity" or plan_name.startswith("rkv")) else min(args.concurrency, 2)
-        eff_mem_ratio = 0.70 if plan_name.startswith("rkv") else max(args.memory_ratio, 0.78)
+        eff_mem_ratio = 0.70 if plan_name.startswith("rkv") else max(args.memory_ratio, 0.94)
         try:
             proc = launch_server(
                 gpu=args.gpu,
@@ -369,14 +369,15 @@ def main() -> None:
                 eviction_plan=plan_name,
                 zero_kv_copy=zkc,
                 memory_ratio=eff_mem_ratio,
-                max_running_requests=max(eff_conc + 4, 8),
-                cuda_graph_max_bs=max(eff_conc, 8),
+                max_running_requests=4,
+                cuda_graph_max_bs=2,
                 max_seq_len=52000,
                 max_extend_length=52000,
-                prefill_chunk_size=0,
+                prefill_chunk_size=4096,
                 compact_interval=128,
                 compact_after_prefill=True,
-                debug_dir=dbg,
+                compact_aware_kv_reserve=(plan_name not in {"none", "identity"}),
+                debug_dir=dbg.resolve(),
                 log_path=log,
             )
             bfcl_stats = asyncio.run(
