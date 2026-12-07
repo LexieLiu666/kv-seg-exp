@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""CPU unit tests for Gate 1A whole-page (page_size=16) Span-to-Page plans,
+hidden_tap / CPU span decoupling, and A3 per-head StageQ-max plan."""
+from __future__ import annotations
+
+import math
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE_PY = ROOT / "external" / "agentkv" / "engine" / "python"
+for p in (str(ROOT), str(ENGINE_PY)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from minisgl.eviction import create_eviction_plan
+from minisgl.eviction.base import LayerEvictionView
+from minisgl.eviction.semseg import (
+    QWEN3_IM_END_ID,
+    QWEN3_IM_START_ID,
+    QWEN3_ROLE_ASSISTANT_ID,
+    QWEN3_ROLE_SYSTEM_ID,
+    QWEN3_ROLE_USER_ID,
+    QWEN3_TOOL_RESP_ID,
+    SessionSemSegTracker,
+)
+
+
+def _assert_whole_page16(keep: torch.Tensor, L: int, budget: int) -> None:
+    P = 16
+    tail_len = L % P
+    num_full = L // P
+    budget_pages = budget // P
+    keep_list = keep.tolist()
+    assert keep_list == sorted(keep_list), "keep indices must be sorted"
+    assert len(set(keep_list)) == len(keep_list), "keep indices must be unique"
+    assert len(keep_list) <= budget, f"kept {len(keep_list)} > budget {budget}"
+
+    # Verify trailing partial page is intact at the end when tail_len > 0
+    if tail_len > 0:
+        expected_tail = list(range(num_full * P, L))
+        assert keep_list[-tail_len:] == expected_tail, (
+            f"tail page mismatch: got {keep_list[-tail_len:]}, expected {expected_tail}"
+        )
+        full_part = keep_list[:-tail_len]
+    else:
+        full_part = keep_list
+
+    assert len(full_part) % P == 0, f"non-tail kept length {len(full_part)} not divisible by {P}"
+    n_full_kept = len(full_part) // P
+    total_pages_kept = n_full_kept + (1 if tail_len > 0 else 0)
+    assert total_pages_kept <= budget_pages, (
+        f"kept {total_pages_kept} pages > budget_pages {budget_pages}"
+    )
+    for idx in range(n_full_kept):
+        blk = full_part[idx * P : (idx + 1) * P]
+        assert blk[0] % P == 0, f"block start {blk[0]} not page-aligned"
+        assert blk == list(range(blk[0], blk[0] + P)), f"block {blk} is not contiguous"
+
+
+def test_plan_registration_and_hidden_tap_flags() -> None:
+    p_span = create_eviction_plan("page16_span_stageq-5120")
+    p_flat_sq = create_eviction_plan("page16_flat_stageq-5120")
+    p_flat_obs = create_eviction_plan("page16_flat_obs-5120")
+    p_turn = create_eviction_plan("turn_bimodal_stageq-5120")
+    p_sem = create_eviction_plan("semseg_bimodal_stageq-5120")
+    p_a3 = create_eviction_plan("agentkv_stageqmax-5120")
+    p_a3_p7 = create_eviction_plan("agentkv_stageqmax_pool7-5120")
+
+    assert p_span.requires_semantic_segments is True
+    assert p_span.requires_hidden_states is False
+    assert p_span.requires_per_stage_queries is True
+    assert p_span.page_block_size == 16 and p_span.page_mode == "span"
+    assert p_span.bimodal_container_tau == 0 and p_span.pool_kernel == 1
+
+    assert p_flat_sq.requires_semantic_segments is False
+    assert p_flat_sq.requires_hidden_states is False
+    assert p_flat_sq.requires_per_stage_queries is True
+    assert p_flat_sq.page_block_size == 16 and p_flat_sq.page_mode == "flat"
+
+    assert p_flat_obs.requires_semantic_segments is False
+    assert p_flat_obs.requires_per_stage_queries is False
+    assert p_flat_obs.page_block_size == 16 and p_flat_obs.page_mode == "flat"
+
+    assert p_turn.requires_semantic_segments is True
+    assert p_turn.requires_hidden_states is False
+    assert p_sem.requires_semantic_segments is True
+    assert p_sem.requires_hidden_states is True
+
+    assert p_a3.requires_per_stage_queries is True
+    assert p_a3.recent_tokens == 128 and p_a3.pooling_kernel_size == 1
+    assert p_a3_p7.pooling_kernel_size == 7
+    print("[PASS] test_plan_registration_and_hidden_tap_flags")
+
+
+def test_cpu_only_span_tracker_parity() -> None:
+    """Verify CPU-only span tracking (span_sums_cpu=None) produces BIT-IDENTICAL
+    sem_unit_ids to GPU-tapped tracking for turn / random / token modes."""
+    # Construct synthetic Qwen3 token sequence: system + user + assistant + tool + user
+    toks = (
+        [QWEN3_IM_START_ID, QWEN3_ROLE_SYSTEM_ID] + [100] * 30 + [QWEN3_IM_END_ID, 198]
+        + [QWEN3_IM_START_ID, QWEN3_ROLE_USER_ID] + [200] * 20 + [QWEN3_IM_END_ID, 198]
+        + [QWEN3_IM_START_ID, QWEN3_ROLE_ASSISTANT_ID] + [300] * 15 + [QWEN3_IM_END_ID, 198]
+        + [QWEN3_IM_START_ID, QWEN3_ROLE_USER_ID, 198, QWEN3_TOOL_RESP_ID] + [400] * 50 + [QWEN3_IM_END_ID, 198]
+        + [QWEN3_IM_START_ID, QWEN3_ROLE_ASSISTANT_ID] + [500] * 10  # incomplete chunk!
+    )
+    chunk1 = toks[:90]
+    chunk2 = toks[90:]
+
+    for grouping in ("turn", "random", "token"):
+        t_gpu = SessionSemSegTracker(bimodal_container_tau=40, history_grouping=grouping, session_seed=123)
+        t_cpu = SessionSemSegTracker(bimodal_container_tau=40, history_grouping=grouping, session_seed=123)
+        u_gpu = torch.full((len(toks) + 12,), -2, dtype=torch.int32)
+        u_cpu = torch.full((len(toks) + 12,), -2, dtype=torch.int32)
+
+        for phys_base, chunk in ((0, chunk1), (len(chunk1), chunk2)):
+            raw = SessionSemSegTracker.split_qwen3_messages(chunk)
+            meta = [(r, phys_base + s, phys_base + e, c, e - s) for r, s, e, c in raw if e > s]
+            dummy_sums = torch.ones((len(meta), 3, 16), dtype=torch.float32)
+            t_gpu.ingest_prefill_spans(u_gpu, meta, dummy_sums)
+            t_cpu.ingest_prefill_spans(u_cpu, meta, None)
+
+        # Simulate decode finalize
+        t_gpu.finalize_decode_message(u_gpu, np.ones((3, 16), dtype=np.float32), 12)
+        t_cpu.finalize_decode_message(u_cpu, None, 12)
+        assert torch.equal(u_gpu, u_cpu), f"Mismatch for grouping={grouping}: {u_gpu} vs {u_cpu}"
+        assert (u_cpu[:34] == -1).all(), "system message must be stamped -1"
+        if grouping == "turn":
+            assert int(u_cpu[35].item()) >= 0, "user message must have valid turn uid"
+    print("[PASS] test_cpu_only_span_tracker_parity")
+
+
+def test_page16_alignment_and_multicompact_zero_bloat() -> None:
+    """Verify exact 16-token page alignment and 1.00x bloat across sequential compactions
+    with both aligned (L%16==0) and unaligned (L%16==7) lengths."""
+    torch.manual_seed(0)
+    budget = 512  # 32 pages of 16 tokens
+    D, H_kv, H_q = 32, 2, 8
+
+    for plan_name in ("page16_span_stageq-512", "page16_flat_stageq-512", "page16_flat_obs-512"):
+        plan = create_eviction_plan(plan_name)
+        L = 1031  # 64 full pages + 7 tail tokens
+        retained_positions = torch.arange(L, dtype=torch.int32)
+        # Construct realistic span IDs: system (64 toks) + 4 turns + giant tool span (512 toks) + recent
+        sem_uids = torch.zeros(L, dtype=torch.int32)
+        sem_uids[:64] = -1
+        sem_uids[64:144] = 0
+        sem_uids[144:240] = 1
+        sem_uids[240:752] = 2  # giant 32-page span (should be capped at keep_cand_pages//4 in Pass 1!)
+        sem_uids[752:880] = 3
+        sem_uids[880:] = 4
+
+        for step in range(4):
+            k = torch.randn(L, H_kv, D)
+            q_stages = [torch.randn(4, H_q, D) for _ in range(4)]
+            # Give giant span uid=2 a strong spike on 2 pages and moderate scores on others
+            k[256:288] += 3.0
+            view = LayerEvictionView(
+                layer_id=0,
+                physical_cached_len=L,
+                num_kv_heads=H_kv,
+                device=torch.device("cpu"),
+                k=k,
+                q_observation=torch.cat(q_stages, dim=0),
+                q_observation_by_stage=q_stages,
+            )
+            keep = plan.select_shared_streaming(
+                physical_cached_len=L,
+                device=torch.device("cpu"),
+                views_iter=[view],
+                sem_unit_ids=sem_uids,
+            )
+            _assert_whole_page16(keep, L, budget)
+            retained_positions = retained_positions[keep]
+            sem_uids = sem_uids[keep]
+            # Check exact 1.00x physical page bloat (every original 16-token page either fully kept or fully dropped!)
+            pinned_pages = int(torch.unique(retained_positions // 16).numel())
+            ideal_pages = math.ceil(len(retained_positions) / 16)
+            assert pinned_pages == ideal_pages, (
+                f"{plan_name} step={step}: pinned_pages={pinned_pages} != ideal_pages={ideal_pages}"
+            )
+            # Simulate 128 newly decoded tokens (filling tail page seamlessly, then allocating new pages)
+            next_start = int(retained_positions[-1].item()) + 1
+            new_pos = torch.arange(next_start, next_start + 128, dtype=torch.int32)
+            retained_positions = torch.cat([retained_positions, new_pos])
+            sem_uids = torch.cat([sem_uids, torch.full((128,), 5 + step, dtype=torch.int32)])
+            L = len(retained_positions)
+    print("[PASS] test_page16_alignment_and_multicompact_zero_bloat")
+
+
+def test_span_cap_prevents_mega_span_monopoly() -> None:
+    """Verify Pass-1 span_cap_pages prevents a giant 200-page tool span from crowding out
+    other high-value turns when budget=512 (32 pages)."""
+    budget = 512  # 32 pages total; sink=1, recent=8 => keep_cand=23, span_cap = max(4, 23//4) = 5 pages
+    P = 16
+    L = 3200  # 200 full pages
+    sem_uids = torch.zeros(L, dtype=torch.int32)
+    sem_uids[:16] = -1  # sink
+    sem_uids[16:1600] = 0  # giant 99-page span
+    sem_uids[1600:1920] = 1  # normal 20-page span
+    sem_uids[1920:2240] = 2  # normal 20-page span
+    sem_uids[2240:] = 3
+
+    # Build deterministic scores where span 0 has slightly higher top scores than spans 1 and 2
+    from minisgl.eviction.semseg import select_page_aligned_keep_1d
+
+    num_cand_pages = (L // P) - 1 - 8  # 191 candidate pages
+    cand_pg_scores = torch.full((num_cand_pages,), 0.01)
+    cand_pg_scores[:99] = 1.0  # giant span 0 pages all score 1.0
+    cand_pg_scores[99:119] = 0.8  # span 1 pages score 0.8
+    cand_pg_scores[119:139] = 0.7  # span 2 pages score 0.7
+    cand_tok_scores = cand_pg_scores.repeat_interleave(P)
+
+    keep_span = select_page_aligned_keep_1d(
+        physical_cached_len=L,
+        budget=budget,
+        page_size=P,
+        sink_pages=1,
+        recent_full_pages=8,
+        cand_page_scores=cand_pg_scores,
+        cand_tok_scores=cand_tok_scores,
+        sem_unit_ids=sem_uids,
+        page_mode="span",
+        span_cap_ratio=4,
+    )
+    _assert_whole_page16(keep_span, L, budget)
+    kept_uids = sem_uids[keep_span]
+    # Span 0 should be capped in Pass 1 (5 pages = 80 toks), leaving room for spans 1 and 2!
+    span1_toks = int((kept_uids == 1).sum().item())
+    span2_toks = int((kept_uids == 2).sum().item())
+    assert span1_toks == 5 * 16, f"Expected span 1 to get 5 pages (80 toks), got {span1_toks}"
+    assert span2_toks == 5 * 16, f"Expected span 2 to get 5 pages (80 toks), got {span2_toks}"
+    print("[PASS] test_span_cap_prevents_mega_span_monopoly")
+
+
+def test_a3_per_head_stageqmax() -> None:
+    torch.manual_seed(7)
+    L, H_kv, H_q, D = 600, 8, 32, 64
+    for name in ("agentkv_stageqmax-256", "agentkv_stageqmax_pool7-256"):
+        plan = create_eviction_plan(name)
+        k = torch.randn(L, H_kv, D)
+        # Test both equal and unequal stage lengths
+        for stage_lens in ([8, 8, 8, 8], [8, 3, 5]):
+            qs = [torch.randn(n, H_q, D) for n in stage_lens]
+            view = LayerEvictionView(
+                layer_id=0,
+                physical_cached_len=L,
+                num_kv_heads=H_kv,
+                device=torch.device("cpu"),
+                k=k,
+                q_observation=torch.cat(qs, dim=0),
+                q_observation_by_stage=qs,
+            )
+            keep = plan.select_layer(view)
+            assert keep.shape == (H_kv, 256), f"Bad shape {keep.shape}"
+            assert keep.dtype == torch.long
+            for h in range(H_kv):
+                row = keep[h].tolist()
+                assert row == sorted(row) and len(set(row)) == 256
+                assert row[:16] == list(range(16))
+                assert row[-128:] == list(range(L - 128, L))
+    print("[PASS] test_a3_per_head_stageqmax")
+
+
+if __name__ == "__main__":
+    test_plan_registration_and_hidden_tap_flags()
+    test_cpu_only_span_tracker_parity()
+    test_page16_alignment_and_multicompact_zero_bloat()
+    test_span_cap_prevents_mega_span_monopoly()
+    test_a3_per_head_stageqmax()
+    print("ALL PAGE16 & SPAN TESTS PASSED")

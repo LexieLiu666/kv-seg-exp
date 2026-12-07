@@ -39,7 +39,40 @@ from openai import AsyncOpenAI
 ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
 AGENTKV_ROOT = ROOT / "external" / "agentkv"
 ENGINE_ROOT = AGENTKV_ROOT / "engine"
-MODEL_PATH = Path(os.environ.get("MODEL_PATH", str(ROOT.parent / "models" / "Qwen3-8B")))
+
+
+def _resolve_model_path() -> Path:
+    env_p = os.environ.get("MODEL_PATH")
+    if env_p:
+        return Path(env_p)
+    for cand in (
+        ROOT.parent / "models" / "Qwen3-8B",
+        Path("/mnt/disk1/liuxiaoyu/models/Qwen3-8B"),
+    ):
+        if cand.exists():
+            return cand
+    return ROOT.parent / "models" / "Qwen3-8B"
+
+
+MODEL_PATH = _resolve_model_path()
+
+
+def get_git_commits() -> dict[str, str]:
+    """Return short git commit hashes for kv_seg_exp and engine repos for reproducibility."""
+    out: dict[str, str] = {}
+    for label, repo_dir in (("kv_seg_exp", ROOT), ("engine", ENGINE_ROOT)):
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            out[label] = res.stdout.strip()
+        except Exception:
+            out[label] = "unknown"
+    return out
 
 
 def _resolve_minisgl_python() -> Path:
@@ -184,6 +217,8 @@ def launch_server(
     max_extend_length: int | None = None,
     prefill_chunk_size: int = 0,
     compact_aware_kv_reserve: bool = False,
+    page_size: int = 1,
+    tp_size: int = 1,
 ) -> subprocess.Popen[str]:
     debug_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +238,7 @@ def launch_server(
         "127.0.0.1",
         "--port",
         str(port),
+        *(["--tp-size", str(tp_size)] if tp_size > 1 else []),
         "--max-running-requests",
         str(max_running_requests),
         "--cuda-graph-max-bs",
@@ -218,7 +254,7 @@ def launch_server(
         "--attention-backend",
         "fi",
         "--page-size",
-        "1",
+        str(page_size),
         "--eviction-plan",
         eviction_plan,
         "--compact-interval",
@@ -309,6 +345,11 @@ def parse_compact_debug(debug_dir: Path) -> dict[str, Any]:
         "mean_total_cpu_ms": _mean("total_cpu_ms"),
         "total_select_gpu_ms": _sum("select_gpu_ms"),
         "total_compact_gpu_ms": _sum("compact_gpu_ms"),
+        "mean_page16_pinned_pages": _mean("page16_pinned_pages"),
+        "mean_page16_ideal_pages": _mean("page16_ideal_pages"),
+        "mean_page16_bloat": _mean("page16_bloat"),
+        "max_page16_bloat": _max("page16_bloat"),
+        "mean_page32_bloat": _mean("page32_bloat"),
     }
 
 

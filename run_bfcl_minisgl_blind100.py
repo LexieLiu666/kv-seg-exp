@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from run_bfcl_minisgl import load_bfcl_multi_turn, run_plan_suite
-from step3b_minisgl_bench import _stop_server, launch_server, parse_compact_debug
+from step3b_minisgl_bench import _stop_server, get_git_commits, launch_server, parse_compact_debug
 
 ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
 ORIG100_REF = Path(
@@ -50,6 +50,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=ROOT / "runs" / "step3b_bfcl_minisgl_blind100")
     ap.add_argument("--concurrency", type=int, default=0, help="0 = legacy auto (1 for none/rkv, 2 else); set 1 for strict determinism")
     ap.add_argument("--task-ids-file", type=Path, default=None, help="Optional JSON list of task IDs to subset Blind-100")
+    ap.add_argument("--page-size", type=int, default=1)
+    ap.add_argument("--tp-size", type=int, default=1)
     ap.add_argument("--also-verify-orig3", action="store_true", help="For plan=none: also evaluate the 3 orig identity api_err tasks")
     args = ap.parse_args()
 
@@ -91,6 +93,8 @@ def main() -> None:
             compact_interval=128,
             compact_after_prefill=True,
             compact_aware_kv_reserve=(plan_name not in {"none", "identity"}),
+            page_size=args.page_size,
+            tp_size=args.tp_size,
             debug_dir=dbg,
             log_path=log,
         )
@@ -113,8 +117,11 @@ def main() -> None:
         summary = {
             "split": "unseen_blind_100",
             "plan": plan_name,
+            "page_size": args.page_size,
+            "tp_size": args.tp_size,
             "zero_kv_copy": True,
             "eff_conc": eff_conc,
+            "git_commits": get_git_commits(),
             "bfcl": bfcl_stats,
             "compact": compact_stats,
         }

@@ -39,7 +39,7 @@ from run_bfcl_kv_v3 import (
     load_bfcl_multi_turn,
     multi_turn_checker,
 )
-from step3b_minisgl_bench import _stop_server, launch_server, parse_compact_debug
+from step3b_minisgl_bench import _stop_server, get_git_commits, launch_server, parse_compact_debug
 
 
 def _build_bfcl_system_content(functions: list[dict[str, Any]]) -> str:
@@ -324,6 +324,8 @@ def main() -> None:
     ap.add_argument("--max-new-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--plans", nargs="+", default=None)
+    ap.add_argument("--page-size", type=int, default=1)
+    ap.add_argument("--tp-size", type=int, default=1)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", type=Path, default=ROOT / "runs" / "step3b_bfcl_minisgl")
     args = ap.parse_args()
@@ -377,6 +379,8 @@ def main() -> None:
                 compact_interval=128,
                 compact_after_prefill=True,
                 compact_aware_kv_reserve=(plan_name not in {"none", "identity"}),
+                page_size=args.page_size,
+                tp_size=args.tp_size,
                 debug_dir=dbg.resolve(),
                 log_path=log,
             )
@@ -398,8 +402,11 @@ def main() -> None:
             compact_stats = parse_compact_debug(dbg)
             summary_all[label] = {
                 "plan": plan_name,
+                "page_size": args.page_size,
+                "tp_size": args.tp_size,
                 "zero_kv_copy": zkc,
                 "concurrency": args.concurrency,
+                "git_commits": get_git_commits(),
                 "bfcl": bfcl_stats,
                 "compact": compact_stats,
             }
