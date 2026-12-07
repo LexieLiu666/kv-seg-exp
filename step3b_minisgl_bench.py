@@ -222,6 +222,10 @@ def launch_server(
     page_size: int = 1,
     tp_size: int = 1,
 ) -> subprocess.Popen[str]:
+    debug_dir = debug_dir.resolve()
+    log_path = log_path.resolve()
+    if semseg_debug_jsonl is not None:
+        semseg_debug_jsonl = semseg_debug_jsonl.resolve()
     debug_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if semseg_debug_jsonl is not None and semseg_debug_jsonl.exists():
