@@ -108,6 +108,7 @@ def _detect_gpu_arch(gpu: str) -> str | None:
     arch: str | None = None
     try:
         probe_env = os.environ.copy()
+        probe_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         probe_env["CUDA_VISIBLE_DEVICES"] = first_gpu
         res = subprocess.run(
             [str(VENV_PY), "-c", "import torch; c=torch.cuda.get_device_capability(0); print(f'{c[0]}.{c[1]}')"],
@@ -133,6 +134,7 @@ def _build_env(
     semseg_debug_jsonl: Path | None = None,
 ) -> dict[str, str]:
     env = os.environ.copy()
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = gpu
     env["MINISGL_ZERO_KV_COPY"] = "1" if zero_kv_copy else "0"
     env.setdefault("KV_SEG_ROOT", str(ROOT))
@@ -549,6 +551,7 @@ for (role, s, e), vecs in zip(spans, vecs_list):
 Path("{out_json}").write_text(json.dumps(out, indent=2))
 """
     env = os.environ.copy()
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = gpu
     py_exe = str(HF_PY) if HF_PY.exists() else str(VENV_PY)
     subprocess.run([py_exe, "-c", helper], env=env, check=True)
