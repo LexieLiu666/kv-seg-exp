@@ -22,11 +22,13 @@ from typing import Any
 
 from openai import OpenAI
 
-sys.path.insert(0, "/mnt/docker-data/liuxiaoyu/kv_seg_exp")
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from step3b_minisgl_bench import MODEL_PATH, _stop_server, launch_server
 from step3b_longctx_stress import parse_compact_events_detailed
 
-LOCOMO_PATH = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/data/locomo/locomo10.json")
+LOCOMO_PATH = ROOT / "data" / "locomo" / "locomo10.json"
 
 CAT_NAMES = {
     1: "multi_hop",
@@ -425,7 +427,7 @@ def main() -> None:
     ap.add_argument("--gpu", required=True)
     ap.add_argument("--port", type=int, default=30470)
     ap.add_argument("--plan", required=True)
-    ap.add_argument("--out", type=Path, default=Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/runs/pilot_locomo_minisgl"))
+    ap.add_argument("--out", type=Path, default=ROOT / "runs" / "pilot_locomo_minisgl")
     ap.add_argument("--conv-indices", default="0,1,2", help="Comma-separated conversation indices (0..9)")
     ap.add_argument("--categories", default="1,2,3,4", help="QA categories (1..4 answerable, 5 adversarial)")
     ap.add_argument("--max-qa-per-conv", type=int, default=0, help="0 = all matching QAs in each selected conv")

@@ -10,14 +10,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from run_bfcl_minisgl import load_bfcl_multi_turn, run_plan_suite
 from step3b_minisgl_bench import _stop_server, launch_server, parse_compact_debug
 
-ROOT = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp")
-ORIG100_REF = ROOT / "runs" / "step3b_bfcl_minisgl" / "agentkv-5120_c4" / "results.jsonl"
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
+ORIG100_REF = Path(
+    os.environ.get(
+        "BFCL_ORIG100_REF",
+        str(ROOT / "runs" / "step3b_bfcl_minisgl" / "agentkv-5120_c4" / "results.jsonl"),
+    )
+)
 ORIG_IDENTITY_ERR_IDS = [
     "multi_turn_long_context_113",
     "multi_turn_long_context_119",

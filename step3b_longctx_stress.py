@@ -309,7 +309,7 @@ def main() -> None:
     ap.add_argument(
         "--out",
         type=Path,
-        default=Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/runs/step3b_longctx_stress"),
+        default=Path(__file__).resolve().parent / "runs" / "step3b_longctx_stress",
     )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)

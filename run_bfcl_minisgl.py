@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import copy
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-ROOT = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp")
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

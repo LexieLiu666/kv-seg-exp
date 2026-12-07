@@ -36,18 +36,61 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-ROOT = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp")
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
 AGENTKV_ROOT = ROOT / "external" / "agentkv"
 ENGINE_ROOT = AGENTKV_ROOT / "engine"
-MODEL_PATH = Path("/mnt/docker-data/liuxiaoyu/models/Qwen3-8B")
-VENV_PY = ROOT / ".venv-minisgl" / "bin" / "python"
-HF_PY = Path("/mnt/docker-data/liangke/.venv-lychee/bin/python")
+MODEL_PATH = Path(os.environ.get("MODEL_PATH", str(ROOT.parent / "models" / "Qwen3-8B")))
+
+
+def _resolve_minisgl_python() -> Path:
+    override = os.environ.get("MINISGL_PYTHON")
+    if override:
+        return Path(override)
+    local_venv = ROOT / ".venv-minisgl" / "bin" / "python"
+    if local_venv.is_file():
+        return local_venv
+    return Path(sys.executable)
+
+
+VENV_PY = _resolve_minisgl_python()
+HF_PY = Path(os.environ.get("HF_PYTHON", "/mnt/docker-data/liangke/.venv-lychee/bin/python"))
 CU13_HOME = ROOT / ".venv-minisgl" / "lib" / "python3.12" / "site-packages" / "nvidia" / "cu13"
 NVCC_BIN = CU13_HOME / "bin"
-DEFAULT_47D_CKPT = ROOT / "runs" / "step2_native_mlp" / "invariant_mlp_v3_47d_qwen3_8b.pt"
+DEFAULT_47D_CKPT = Path(
+    os.environ.get("SEMSEG_47D_CKPT", str(ROOT / "runs" / "step2_native_mlp" / "invariant_mlp_v3_47d_qwen3_8b.pt"))
+)
 
 # Qwen3-8B KV size per token: 36 layers * 2 (K+V) * 8 kv_heads * 128 head_dim * 2 B (bf16) = 147,456 B
 QWEN3_8B_KV_BYTES_PER_TOK = 36 * 2 * 8 * 128 * 2
+
+_GPU_ARCH_CACHE: dict[str, str | None] = {}
+
+
+def _detect_gpu_arch(gpu: str) -> str | None:
+    first_gpu = gpu.split(",")[0].strip()
+    if not first_gpu:
+        return None
+    if first_gpu in _GPU_ARCH_CACHE:
+        return _GPU_ARCH_CACHE[first_gpu]
+    arch: str | None = None
+    try:
+        probe_env = os.environ.copy()
+        probe_env["CUDA_VISIBLE_DEVICES"] = first_gpu
+        res = subprocess.run(
+            [str(VENV_PY), "-c", "import torch; c=torch.cuda.get_device_capability(0); print(f'{c[0]}.{c[1]}')"],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        out = res.stdout.strip()
+        if out:
+            arch = out.splitlines()[-1].strip()
+    except Exception:
+        arch = None
+    _GPU_ARCH_CACHE[first_gpu] = arch
+    return arch
 
 
 def _build_env(
@@ -59,6 +102,7 @@ def _build_env(
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpu
     env["MINISGL_ZERO_KV_COPY"] = "1" if zero_kv_copy else "0"
+    env.setdefault("KV_SEG_ROOT", str(ROOT))
     if stageq_profile:
         env["STAGEQ_PROFILE_SPLIT"] = "1"
     if semseg_debug_jsonl is not None:
@@ -66,9 +110,15 @@ def _build_env(
     else:
         env.pop("MINISGL_SEMSEG_DEBUG_JSONL", None)
     env.setdefault("FLASHINFER_WORKSPACE_BASE", "/tmp/minisgl_fi_lxy")
-    env.setdefault("FLASHINFER_CUDA_ARCH_LIST", "8.0 9.0 12.0")
-    env.setdefault("TVM_FFI_CUDA_ARCH_LIST", "12.0")
-    env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
+    arch = _detect_gpu_arch(gpu)
+    if arch is not None and arch != "12.0":
+        env.setdefault("FLASHINFER_CUDA_ARCH_LIST", arch)
+        env.setdefault("TVM_FFI_CUDA_ARCH_LIST", arch)
+        env.setdefault("TORCH_CUDA_ARCH_LIST", arch)
+    else:
+        env.setdefault("FLASHINFER_CUDA_ARCH_LIST", "8.0 9.0 12.0")
+        env.setdefault("TVM_FFI_CUDA_ARCH_LIST", "12.0")
+        env.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     if CU13_HOME.is_dir():
         env.setdefault("CUDA_HOME", str(CU13_HOME))
         cu13_lib = str(CU13_HOME / "lib")

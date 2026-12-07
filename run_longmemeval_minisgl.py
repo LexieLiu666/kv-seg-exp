@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -20,12 +21,14 @@ from typing import Any
 
 from openai import OpenAI
 
-sys.path.insert(0, "/mnt/docker-data/liuxiaoyu/kv_seg_exp")
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from run_locomo_minisgl import strip_think, token_f1
 from step3b_longctx_stress import parse_compact_events_detailed
 from step3b_minisgl_bench import MODEL_PATH, _stop_server, launch_server
 
-LME_PATH = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/data/longmemeval/longmemeval_s_cleaned.json")
+LME_PATH = ROOT / "data" / "longmemeval" / "longmemeval_s_cleaned.json"
 
 
 def _approx_session_tokens(sess: list[dict[str, str]]) -> int:
@@ -305,7 +308,7 @@ def main() -> None:
     ap.add_argument("--gpu", required=True)
     ap.add_argument("--port", type=int, default=30470)
     ap.add_argument("--plan", required=True)
-    ap.add_argument("--out", type=Path, default=Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/runs/pilot_lme_minisgl"))
+    ap.add_argument("--out", type=Path, default=ROOT / "runs" / "pilot_lme_minisgl")
     ap.add_argument("--max-tasks", type=int, default=60)
     ap.add_argument("--target-tokens", type=int, default=22000)
     ap.add_argument("--max-tokens", type=int, default=64)

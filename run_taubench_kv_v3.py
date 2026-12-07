@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import types
@@ -18,7 +19,9 @@ from typing import Any
 
 import torch
 
-TAUBENCH_ROOT = Path("/mnt/benchmark-data/wangmingxuan/benchmark/tau-bench/source")
+TAUBENCH_ROOT = Path(
+    os.environ.get("TAUBENCH_ROOT", "/mnt/benchmark-data/wangmingxuan/benchmark/tau-bench/source")
+)
 if str(TAUBENCH_ROOT) not in sys.path:
     sys.path.insert(0, str(TAUBENCH_ROOT))
 # Stub litellm cleanly since we inject LocalHTTPUserSimulationEnv (zero external API)

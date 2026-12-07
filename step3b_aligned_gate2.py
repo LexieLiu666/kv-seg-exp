@@ -131,7 +131,7 @@ def main() -> None:
     ap.add_argument("--gpu", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--budget", type=int, default=2048)
-    ap.add_argument("--out", type=Path, default=Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/runs/step3b_aligned_gate2"))
+    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "runs" / "step3b_aligned_gate2")
     args = ap.parse_args()
 
     B = args.budget

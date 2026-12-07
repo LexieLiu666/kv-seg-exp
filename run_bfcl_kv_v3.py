@@ -37,16 +37,24 @@ from typing import Any
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-BFCL_ROOT = Path(
+ROOT = Path(os.environ.get("KV_SEG_ROOT", str(Path(__file__).resolve().parent)))
+_LOCAL_BFCL_ROOT = ROOT / "external" / "agentkv" / "gorilla" / "berkeley-function-call-leaderboard"
+_FALLBACK_BFCL_ROOT = Path(
     "/mnt/benchmark-data/wangmingxuan/路由跑benchmark/benchmark/bfcl_v3/source/berkeley-function-call-leaderboard"
 )
+if os.environ.get("BFCL_ROOT"):
+    BFCL_ROOT = Path(os.environ["BFCL_ROOT"])
+elif _LOCAL_BFCL_ROOT.is_dir():
+    BFCL_ROOT = _LOCAL_BFCL_ROOT
+else:
+    BFCL_ROOT = _FALLBACK_BFCL_ROOT
 LYCHEE_REPO = Path("/mnt/docker-data/liangke/lychee_step_data/src/LycheeMem")
-DEFAULT_MODEL = Path("/mnt/docker-data/liuxiaoyu/models/Qwen3-8B")
+DEFAULT_MODEL = Path(os.environ.get("MODEL_PATH", str(ROOT.parent / "models" / "Qwen3-8B")))
 DEFAULT_EMB = Path("/mnt/docker-data/liangke/models/Qwen3-Embedding-0.6B")
 
 if str(BFCL_ROOT) not in sys.path:
     sys.path.insert(0, str(BFCL_ROOT))
-os.environ.setdefault("BFCL_PROJECT_ROOT", "/mnt/docker-data/liuxiaoyu/kv_seg_exp/bfcl_work")
+os.environ.setdefault("BFCL_PROJECT_ROOT", str(ROOT / "bfcl_work"))
 
 from bfcl_eval.constants.category_mapping import MULTI_TURN_FUNC_DOC_FILE_MAPPING, TEST_FILE_MAPPING
 from bfcl_eval.constants.eval_config import MULTI_TURN_FUNC_DOC_PATH, POSSIBLE_ANSWER_PATH, PROMPT_PATH
@@ -76,7 +84,10 @@ from native_segmenter import (
 )
 
 DEFAULT_NATIVE_MLP_CKPT = Path(
-    "/mnt/docker-data/liuxiaoyu/kv_seg_exp/runs/step2_native_mlp/invariant_mlp_v3_47d_qwen3_8b.pt"
+    os.environ.get(
+        "SEMSEG_47D_CKPT",
+        str(ROOT / "runs/step2_native_mlp/invariant_mlp_v3_47d_qwen3_8b.pt"),
+    )
 )
 CONTAINER_SEM_UNIT_ID = -3
 

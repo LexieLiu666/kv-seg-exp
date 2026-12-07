@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-ENGINE_PY = Path("/mnt/docker-data/liuxiaoyu/kv_seg_exp/external/agentkv/engine/python")
+ENGINE_PY = Path(__file__).resolve().parents[1] / "external" / "agentkv" / "engine" / "python"
 if str(ENGINE_PY) not in sys.path:
     sys.path.insert(0, str(ENGINE_PY))
 
