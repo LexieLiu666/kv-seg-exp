@@ -337,7 +337,9 @@ def parse_compact_debug(debug_dir: Path) -> dict[str, Any]:
     return {
         "num_compactions": len(events),
         "compact_backends": backends,
-        "zero_kv_copy_events": backends.get("zero_kv_copy_page_table", 0),
+        "zero_kv_copy_events": sum(
+            v for k, v in backends.items() if k.startswith("zero_kv_copy_page_table")
+        ),
         "mean_old_physical_cached_len": _mean("old_physical_cached_len"),
         "mean_new_physical_cached_len": mean_after,
         "peak_old_physical_cached_len": peak_before,
