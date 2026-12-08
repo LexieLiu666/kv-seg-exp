@@ -48,7 +48,7 @@ for idx in "${!GPU_ARR[@]}"; do
   gpu="${GPU_ARR[$idx]}"
   log="$OUT_DIR/shard${idx}_gpu${gpu}.log"
   echo "  -> Launching shard $idx/$NUM_SHARDS on GPU $gpu (log: $log)"
-  CUDA_VISIBLE_DEVICES="$gpu" PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
+  CUDA_DEVICE_ORDER="PCI_BUS_ID" CUDA_VISIBLE_DEVICES="$gpu" PYTORCH_ALLOC_CONF="expandable_segments:True" \
     "$PYTHON" -u "$ROOT/semboundary_v2/run_gate2_oracle_excision.py" \
     --model-path "$MODEL_PATH" \
     --corpus-path "$CORPUS_PATH" \

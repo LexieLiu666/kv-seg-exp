@@ -746,9 +746,15 @@ def main() -> None:
 
     dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        free_b, tot_b = torch.cuda.mem_get_info(device)
+        print(
+            f"[GPU Guard] {torch.cuda.get_device_name(device)} | free={free_b/1e9:.2f}GB / {tot_b/1e9:.2f}GB",
+            flush=True,
+        )
     model = AutoModelForCausalLM.from_pretrained(
         args.model_path,
-        torch_dtype=dtype_map[args.dtype],
+        dtype=dtype_map[args.dtype],
         attn_implementation="sdpa",
         trust_remote_code=True,
     ).to(device).eval()
