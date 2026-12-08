@@ -266,10 +266,68 @@ def test_a3_per_head_stageqmax() -> None:
     print("[PASS] test_a3_per_head_stageqmax")
 
 
+def test_a3_sys_cpu_span_stamping_and_protection() -> None:
+    """Regression test: agentkv_sys & agentkv_sys_stageqmax MUST stamp sem_unit_ids==-1
+    without GPU hidden taps AND actually retain system prefix tokens in select_layer()."""
+    from minisgl.eviction.semseg import SessionSemSegTracker
+
+    torch.manual_seed(11)
+    L, sys_len, H_kv, H_q, D = 1500, 200, 4, 16, 32
+    for name in ("agentkv_sys-1024", "agentkv_sys_stageqmax-1024"):
+        plan = create_eviction_plan(name)
+        assert plan.protect_system is True
+        assert plan.requires_semantic_segments is True
+        assert plan.requires_hidden_states is False
+        assert getattr(plan, "history_grouping", None) == "turn"
+
+        tracker = SessionSemSegTracker(ckpt_path="", history_grouping=plan.history_grouping)
+        sem_uids = torch.full((L,), -2, dtype=torch.int32)
+        spans = [
+            ("system", 0, sys_len, True, sys_len),
+            ("user", sys_len, 400, True, 400 - sys_len),
+            ("tool", 400, L, True, L - 400),
+        ]
+        tracker.ingest_prefill_spans(sem_uids, spans, span_sums_cpu=None)
+        assert int((sem_uids[:sys_len] == -1).sum().item()) == sys_len, (
+            f"{name}: system tokens were not stamped -1!"
+        )
+
+        # Make system tokens have strongly negative key alignment so plain agentkv evicts them
+        q_val = torch.ones(1, H_q, D)
+        k = torch.zeros(L, H_kv, D)
+        k[:sys_len] = -5.0
+        k[sys_len:] = 5.0
+        qs = [q_val.repeat(8, 1, 1) for _ in range(4)]
+        view = LayerEvictionView(
+            layer_id=0,
+            physical_cached_len=L,
+            num_kv_heads=H_kv,
+            device=torch.device("cpu"),
+            k=k,
+            q_observation=torch.cat(qs, dim=0),
+            q_observation_by_stage=qs,
+            sem_unit_ids=sem_uids,
+        )
+        keep_sys = plan.select_layer(view)
+        base_plan = create_eviction_plan("agentkv-1024")
+        keep_base = base_plan.select_layer(view)
+        for h in range(H_kv):
+            kept_sys_set = set(keep_sys[h].tolist())
+            kept_base_set = set(keep_base[h].tolist())
+            assert all(i in kept_sys_set for i in range(sys_len)), (
+                f"{name}: head {h} dropped protected system prefix!"
+            )
+            assert sum(1 for i in range(16, sys_len) if i in kept_base_set) < (sys_len - 16), (
+                f"Sanity check failed: baseline should evict negative-score system tokens"
+            )
+    print("[PASS] test_a3_sys_cpu_span_stamping_and_protection")
+
+
 if __name__ == "__main__":
     test_plan_registration_and_hidden_tap_flags()
     test_cpu_only_span_tracker_parity()
     test_page16_alignment_and_multicompact_zero_bloat()
     test_span_cap_prevents_mega_span_monopoly()
     test_a3_per_head_stageqmax()
+    test_a3_sys_cpu_span_stamping_and_protection()
     print("ALL PAGE16 & SPAN TESTS PASSED")
