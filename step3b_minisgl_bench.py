@@ -189,16 +189,25 @@ def _wait_ready(port: int, proc: subprocess.Popen[str], log_path: Path | None = 
 
 
 def _stop_server(proc: subprocess.Popen[str] | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=15)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=15)
     except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            pass
+        pass
+    # Always reap any orphaned multiprocessing children in the server process group.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 def launch_server(
@@ -283,7 +292,11 @@ def launch_server(
         text=True,
         start_new_session=True,
     )
-    _wait_ready(port, proc, log_path=log_path)
+    try:
+        _wait_ready(port, proc, log_path=log_path)
+    except BaseException:
+        _stop_server(proc)
+        raise
     return proc
 
 
