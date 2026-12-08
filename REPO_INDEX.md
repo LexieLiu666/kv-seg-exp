@@ -126,6 +126,74 @@
 
 ---
 
-## 四、RTX 4090（24 GB，远端 `10.77.110.187`）待合账状态
-- 4090 侧结果（`BFCL-200` `B=5120`、`B=4096`、`B=8192`、2×2×2 消融、`TP=2 Full KV`、`A2 4090` 压测）均位于远端机器且基于 `2828fb6` 之前提交运行；待拉取 4090 最终原始日志并评估 `CloseSession` 修复对 `c=1` `BFCL` 的影响后，单独登记于 `4090` 分区（严禁与 5090 混表）。
+## 四、RTX 4090（24 GB，`10.77.110.187`）实测全量总账（严禁与 5090 混表）
+
+### 4.1 关键引擎修复：FlashInfer `page_size > 1` Decode 路径对齐（`use_tensor_cores=False`）
+- **实测根因定位（`RTX 4090 ×1`, `Qwen3-8B`, `BFCL Blind-100`, `B=5120`, `c=1`, `chunk=4096`, `post-2828fb6`）**：
+  - 在已合入 `CloseSession` 修复（`2828fb6`）且完全无选择偏置的全量 `Blind-100` 上，开启 FlashInfer FA2 tensor-core decode（默认 `use_tensor_cores=True`）时真 `--page-size 16` 复现显著掉点（`17/100`，`pre-2828fb6` 亦为 `16/100`），而关闭 decode tensor-core（`use_tensor_cores=False`）后立即跃升至 **`31/100 (31.0%)`**（`18W-4L, McNemar p=0.0043`），并完全追平/小幅反超 `--page-size 1` 对照（`28/100`, `8W-5L, p=0.581`）。
+  - **独立微基准校验（RTX 4090, `seq_k=5120, page_size=16`）**：`use_tensor_cores=False` 使 `page_size=1` 与 `page_size=16` 在 decode 步达到 **`max|p1 - p16| == 0.000000` 比特级完全一致**，且延迟无回退（`bs=1: 0.015ms vs 0.017ms`、`bs=4: 0.091ms vs 0.087ms`、`bs=8: 0.188ms vs 0.188ms`、`bs=16: 0.364ms vs 0.363ms`）。
+  - **代码落点**：[fi.py](external/agentkv/engine/python/minisgl/attention/fi.py) 中 `FlashInferBackend.use_tensor_cores` 在 `page_size > 1` 时默认返回 `False`（仍保留 `MINISGL_FLASHINFER_USE_TENSOR_CORES` 显式覆盖），回归测试见 [tests/test_real_page16_zerocopy.py](tests/test_real_page16_zerocopy.py) `test_flashinfer_page16_defaults_to_cuda_core_decode`。
+  - **5090 协同提示**：5090 侧 `τ-bench airline 50` 此前跑在 `page_size=16 + tc=True`；后续 5090 跑 `retail 115`、第二基座模型或复验 `airline 50` 时建议直接 `git pull` 启用该修复。
+
+| `post-2828fb6` 三路同口径验真（`RTX 4090 ×1`, `B=5120`, `c=1`, `chunk=4096`, `memory_ratio=0.94`, `KV 池 ~42,506 tok`） | `page_size` | `use_tensor_cores` | Commit (`exp / engine`) | 总分 (`N=100`) | `TradingBot` (`N=25`) | `Non-TB` (`N=75`) | HTTP 400 (`>52K`) | 续跑段零拷贝 / `p16_bloat` / 完整性报错 | 目录 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`page16_flat_sys_stageq-5120` (真 `p16`, 修复后默认)** | **16** | **False** | `37ec65e / 2828fb6` | **31/100 (31.0%)** | **13/25 (52.0%)** | 18/75 (24.0%) | 1 | `1687/1687` / `1.0015×` / `0` | `runs/gate1b_post2828fb6_blind100_b5120_p16_tc0/` |
+| `page16_flat_sys_stageq-5120` (`p1` 参照) | 1 | True | `37ec65e / 2828fb6` | **28/100 (28.0%)** | 9/25 (36.0%) | **19/75 (25.3%)** | 1 | `1619/1619` / `1.0015×` / `0` | `runs/gate1b_post2828fb6_blind100_b5120_p1_tc1/` |
+| `page16_flat_sys_stageq-5120` (真 `p16`, 旧默认 `tc=True`) | 16 | True | `37ec65e / 2828fb6` | 17/100 (17.0%) | 7/25 (28.0%) | 10/75 (13.3%) | 2 | `1517/1517` / `1.0015×` / `0` | `runs/gate1b_post2828fb6_blind100_b5120_p16_tc1/` |
+
+- **精确双侧 McNemar（`N=100`）**：`p16 (tc=False)` vs `p16 (tc=True)` = `18W-4L (p=0.0043)`；vs `p1 (tc=True)` = `8W-5L (p=0.581)`；vs `token-5120` (`19%`) = `18W-6L (p=0.0227)`；vs `agentkv-5120` (`23%`) = `13W-5L (p=0.0963)`；vs `TP=2 none` (`33%`) = `8W-10L (p=0.815)`。
+
+### 4.2 RTX 4090 真 `--page-size 16` 服务吞吐、长上下文压测与精确 `B_max` 并发墙（A2）
+- **硬件与统一配置**：`RTX 4090 ×1 (GPU 0)`、`memory_ratio=0.88`（实测 KV 池 `30,304` tokens）、`prefill_chunk_size=4096`、`max_seq_len=32768`、`max_extend_length=4096`、`Git Commit: d450bfe / 35f99de`
+- **磁盘目录**：`runs/a2_page16_serving_4090_v2/`
+
+| 套件 | 方案 | `page_size` | 实测 `B_max` | 代表并发吞吐 (tok/s) | `turn_p95` | `cmp_gpu_ms` | `cpu_p95` | KV 拷贝量 | `page16_bloat` | 完整性报错 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`table2_cap` (`B=2048`)** | `none_p16` (Full KV) | 16 | `4` (`c=8` OOM) | `126.3` (`c=4`) | 6,598 ms | 0.00 ms | 0.0 ms | 0.0 MB | — | 0 |
+| | `agentkv-2048_p1` | 1 | `13` (`c=14` OOM) | `219.5` (`c=8`) / `273.6` (`c=13`) | 6,819 ms (`c=13`) | 4.70 ms | 14.8 ms | **16.13 GB (`c=8`)** | 1.965× | 0 |
+| | `token-2048_p1` | 1 | `12` (`c=16` OOM) | `234.0` (`c=8`) / `283.0` (`c=12`) | 6,073 ms (`c=12`) | 0.01 ms | 5.0 ms | 0.0 MB | **2.111×** | 0 |
+| | `page16_flat_sys_stageq-2048_p1` | 1 | `12+` | `227.0` (`c=8`) / `270.9` (`c=12`) | 6,321 ms (`c=12`) | 0.01 ms | 7.7 ms | 0.0 MB | 1.004× | 0 |
+| | **`page16_flat_sys_stageq-2048_p16`** | **16** | **`13` (3.25× vs Full)** | **`227.1` (`c=8`) / `282.4` (`c=13`, +3.2%)** | **6,610 ms** | **0.01 ms (470×)** | **7.7 ms (1.92×)** | **0.0 MB** | **1.004×** | **0** |
+| | **`page16_flat_sys_obs-2048_p16`** | **16** | `12+` | **`234.6` (`c=8`) / `283.1` (`c=12`, +8.0%)** | **6,062 ms** | **0.01 ms** | **5.3 ms** | **0.0 MB** | **1.004×** | **0** |
+| **`table2_nocap` (`B=2048`)** | `agentkv-2048_p1` | 1 | `12+` | `178.7` (`c=8`) | 9,580 ms | 9.95 ms | 113.7 ms (`c=4`) | 6.91 GB (`c=8`) | 2.099× | 0 |
+| | **`page16_flat_sys_stageq-2048_p16`** | **16** | `12+` | **`199.0` (`c=8`, +11.4%)** | **8,957 ms** | **0.01 ms** | **28.5 ms (`c=4`, 4.0×)** | **0.0 MB** | **1.005×** | **0** |
+| **`longctx_b4096` (`20K`)** | `none_p16` (Full KV) | 16 | `0` (`c=1` OOM) | — | — | — | — | 0.0 MB | — | 0 |
+| | `agentkv-4096_p1` | 1 | `5` (`c=6` OOM) | `88.0` (`c=4`) / `95.8` (`c=5`) | 7,410 ms (`c=5`) | 8.94 ms | 41.9 ms (`c=5`) / 295.4 (`c=1`) | **20.16 GB (`c=4`)** | 2.439× | 0 |
+| | `token-4096_p1` | 1 | `4+` (真 `p16` 理论仅 `2`) | `91.1` (`c=4`) | 6,216 ms | 0.01 ms | 34.2 ms | 0.0 MB | **2.989×** | 0 |
+| | **`page16_flat_sys_stageq-4096_p16`** | **16** | **`5` (`c=6` OOM)** | **`89.6` (`c=4`) / `97.4` (`c=5`, +1.7%)** | **7,318 ms** | **0.01 ms (894×)** | **36.4 ms (`c=5`) / 82.0 (`c=1`, 3.6×)** | **0.0 MB** | **1.002×** | **0** |
+
+### 4.3 RTX 4090 `BFCL Blind-100`（dev/val）2×2×2 对称因子消融与三档预算曲线（`c=1`, `chunk=4096`, `memory_ratio=0.94`）
+- **说明**：除 §4.1 三路 `post-2828fb6` 验真外，下表其余条目均在 `2828fb6` 之前完成（同口径 `c=1`, `chunk=4096`, `max_seq_len=52000`，仅 `TP=2 none` 使用 `RTX 4090 ×2` KV 池 `193,360` tok）。`Blind-100` 已于本轮正式封箱。
+
+| 预算 / 类别 | 方案 | `page_size` | Commit (`exp / engine`) | 总分 (`N=100`) | `TradingBot` (`N=25`) | `Non-TB` (`N=75`) | HTTP 400 (`>52K`) | 总 KV 拷贝 | `page16_bloat` | 目录 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **上界 (`TP=2`)** | `none` Full KV (`RTX 4090 ×2`, `193,360 tok`) | 16 | `5246b6b / 35f99de` | **33/100 (33.0%)** | 14/25 | 19/75 | 2 | 0.0 GB | — | `runs/gate1b_page16_blind100_none_tp2/` |
+| **`B=4096`** | `agentkv-4096` | 1 | `629ab4b / 0b014f6` | 21/100 (21.0%) | 6/25 | 15/75 | 1 | 1,580.6 GB | 1.784× | `runs/gate1b_page16_blind100_b4096/` |
+| | `page16_flat_sys_stageq-4096` (pre-`tc0`) | 16 | `629ab4b / 0b014f6` | 20/100 (20.0%) | 10/25 | 10/75 | 2 | 0.0 GB | 1.002× | `runs/gate1b_page16_blind100_b4096/` |
+| **`B=5120` (基线与 A3)** | `token-5120` | 1 | pre-`7c84ab1` / `9b16f22` | 19/100 (19.0%) | 3/25 | 16/75 | 3 | 0.0 GB | — | `runs/clean_bfcl_blind100_b5120/` |
+| | `agentkv-5120` | 1 | pre-`7c84ab1` / `9b16f22` | 23/100 (23.0%) | 4/25 | 19/75 | 1 | ~1.6 TB | — | `runs/clean_bfcl_blind100_b5120/` |
+| | `agentkv_stageqmax-5120` (A3) | 1 | `7c84ab1 / 33fb739` | 22/100 (22.0%) | 2/25 | 20/75 | 0 | 1,635.5 GB | 1.689× | `runs/gate1a_page16_blind100_b5120/` |
+| | `agentkv_sys-5120` (A3-sys, fixed) | 1 | `629ab4b / 0b014f6` | 25/100 (25.0%) | 11/25 | 14/75 | 1 | 1,678.4 GB | 1.342× | `runs/gate1a_page16_blind100_b5120_fixed/` |
+| | `agentkv_sys_stageqmax-5120` (A3-2×2×2, fixed) | 1 | `629ab4b / 0b014f6` | 24/100 (24.0%) | 10/25 | 14/75 | 3 | 1,530.7 GB | 1.336× | `runs/gate1a_page16_blind100_b5120_fixed/` |
+| **`B=5120` (整页消融)** | `token_bimodal_stageq-5120` | 1 | `7c84ab1 / 33fb739` | 24/100 (24.0%) | 8/25 | 16/75 | 2 | 0.0 GB | 1.149× | `runs/gate1a_page16_blind100_b5120/` |
+| | `page16_flat_obs-5120` (no sys) | 1 | `7c84ab1 / 33fb739` | 14/100 (14.0%) | 3/25 | 11/75 | 1 | 0.0 GB | 1.001× | `runs/gate1a_page16_blind100_b5120/` |
+| | `page16_flat_stageq-5120` (no sys) | 1 | `7c84ab1 / 33fb739` | 12/100 (12.0%) | 0/25 | 12/75 | 1 | 0.0 GB | 1.002× | `runs/gate1a_page16_blind100_b5120/` |
+| | `page16_span_stageq-5120` (no sys) | 1 | `7c84ab1 / 33fb739` | 19/100 (19.0%) | 6/25 | 13/75 | 2 | 0.0 GB | 1.001× | `runs/gate1a_page16_blind100_b5120/` |
+| | `page16_flat_sys_obs-5120` (sys, no StageQ) | 1 | `7c84ab1 / 4c27338` | 23/100 (23.0%) | 8/25 | 15/75 | 1 | 0.0 GB | 1.001× | `runs/gate1a_page16_blind100_b5120/` |
+| | `page16_flat_sys_stageq-5120` (pre-`2828fb6`) | 1 | `7c84ab1 / 4c27338` | 29/100 (29.0%) | 10/25 | 19/75 | 1 | 0.0 GB | 1.001× | `runs/gate1a_page16_blind100_b5120/` |
+| | **`page16_flat_sys_stageq-5120` (`post-2828fb6`, `tc=False`)** | **16** | `37ec65e / 2828fb6` | **31/100 (31.0%)** | **13/25** | **18/75** | **1** | **0.0 GB** | **1.001×** | `runs/gate1b_post2828fb6_blind100_b5120_p16_tc0/` |
+| **`B=8192`** | `agentkv-8192` | 1 | `629ab4b / 0b014f6` | 31/100 (31.0%) | 10/25 | 21/75 | 2 | >120.4 GB* | 1.297× | `runs/gate1b_page16_blind100_b8192/` |
+| | **`page16_flat_sys_stageq-8192`** | **16** | `629ab4b / 0b014f6` | **33/100 (33.0%)** | **11/25** | **22/75** | **2** | **0.0 GB** | **1.001×** | `runs/gate1b_page16_blind100_b8192/` |
+
+*\*注：`B=8192` 因断点续跑，磁盘 `compact_events.jsonl` 仅覆盖续跑段（`agentkv-8192` 仅后 9 题即拷贝 `120.4 GB`）。*
+
+### 4.4 RTX 4090 `BFCL Orig-100`（`B=5120, c=1, chunk=4096, memory_ratio=0.94`）
+- **磁盘目录**：`runs/gate1b_page16_orig100_b5120/`（Commit: `5246b6b / 35f99de`，运行于 `2828fb6` 与 `fi.py tc=False` 修复前；同目录中旧版 `agentkv_sys-5120_c1` 为 `0b014f6` 修复前 no-op 产物，严禁引用）
+
+| 方案 | `page_size` | `Orig-100` 总分 | `TradingBot` (`N=25`) | `Non-TB` (`N=75`) | HTTP 400 (`>52K`) | 总 KV 拷贝 | `page16_bloat` | 合并 `BFCL-200` (4090 同口径) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `token-5120` | 1 | 23/100 (23.0%) | 4/25 | 19/75 | 2 | 0.0 GB | 1.822× | 42/200 (21.0%) |
+| `agentkv-5120` | 1 | 24/100 (24.0%) | 6/25 | 18/75 | 2 | **1,707.9 GB** | 1.715× | 47/200 (23.5%) |
+| `page16_flat_sys_obs-5120` (pre-`tc0`) | 16 | 22/100 (22.0%) | 8/25 | 14/75 | 5 | 0.0 GB | 1.001× | 45/200 (22.5%) |
+| `page16_flat_sys_stageq-5120` (pre-`tc0`) | 16 | 23/100 (23.0%) | 6/25 | 17/75 | 6 | 0.0 GB | 1.001× | **54/200 (27.0%)** *(配 `post-2828fb6 p16_tc0`)* / 52/200 *(配旧 `p1`)* |
 

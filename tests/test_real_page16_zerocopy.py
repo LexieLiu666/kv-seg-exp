@@ -304,11 +304,45 @@ def run_live_gpu_page16_acceptance(gpu: str, port: int) -> None:
     print(f"[PASS] Part 2: Live GPU --page-size 16 FlashInfer zero-copy acceptance PASSED (exact_match_vs_p1={exact_match})!")
 
 
+def test_flashinfer_page16_defaults_to_cuda_core_decode() -> None:
+    """Verify FlashInferBackend defaults to CUDA-core decode (use_tensor_cores=False)
+    when page_size > 1 for bit-exact p1==p16 parity, while preserving GQA>=4 default
+    for page_size == 1 and honoring explicit ENV.FLASHINFER_USE_TENSOR_CORES overrides.
+    """
+    from minisgl.attention.fi import FlashInferBackend
+    from minisgl.env import ENV
+
+    old_val = ENV.FLASHINFER_USE_TENSOR_CORES.value
+    try:
+        ENV.FLASHINFER_USE_TENSOR_CORES.value = None
+        cfg_gqa4 = SimpleNamespace(num_qo_heads=32, num_kv_heads=8)
+
+        b_p16 = FlashInferBackend.__new__(FlashInferBackend)
+        b_p16.page_size = 16
+        b_p16.config = cfg_gqa4
+        assert b_p16.use_tensor_cores is False, "page_size=16 must default use_tensor_cores=False"
+
+        b_p1 = FlashInferBackend.__new__(FlashInferBackend)
+        b_p1.page_size = 1
+        b_p1.config = cfg_gqa4
+        assert b_p1.use_tensor_cores is True, "page_size=1 with GQA>=4 must default use_tensor_cores=True"
+
+        ENV.FLASHINFER_USE_TENSOR_CORES.value = True
+        b_override = FlashInferBackend.__new__(FlashInferBackend)
+        b_override.page_size = 16
+        b_override.config = cfg_gqa4
+        assert b_override.use_tensor_cores is True, "explicit ENV override must still take precedence"
+    finally:
+        ENV.FLASHINFER_USE_TENSOR_CORES.value = old_val
+    print("[PASS] Part 1b: FlashInferBackend.use_tensor_cores page_size>1 default & ENV override verified!")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--gpu", default=None, help="Run live GPU Part 2 test on specified GPU index")
     ap.add_argument("--port", type=int, default=30478)
     args = ap.parse_args()
     test_session_ab_physical_page16_reuse_cpu()
+    test_flashinfer_page16_defaults_to_cuda_core_decode()
     if args.gpu is not None:
         run_live_gpu_page16_acceptance(args.gpu, args.port)
