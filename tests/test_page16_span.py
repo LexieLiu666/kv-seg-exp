@@ -323,6 +323,88 @@ def test_a3_sys_cpu_span_stamping_and_protection() -> None:
     print("[PASS] test_a3_sys_cpu_span_stamping_and_protection")
 
 
+def test_close_session_resets_query_ring_and_decode_hidden() -> None:
+    """Regression test: CloseSessionBackendMsg MUST call _free_req_resources() so query_ring
+    and decode_hidden buffers are reset before table_idx is reused by the next session."""
+    from types import SimpleNamespace
+    from minisgl.core import Req, SamplingParams
+    from minisgl.distributed import set_tp_info
+    from minisgl.eviction.query_ring import QueryRingBufferPool
+    from minisgl.message import CloseSessionBackendMsg
+    from minisgl.scheduler.scheduler import Scheduler
+    from minisgl.scheduler.session import SessionManager
+
+    try:
+        set_tp_info(rank=0, size=1)
+    except RuntimeError:
+        pass
+
+    ring = QueryRingBufferPool(
+        max_table_slots=4,
+        num_layers=1,
+        capacity=4,
+        num_q_heads=4,
+        head_dim=8,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        num_stages=4,
+    )
+    # Populate all 4 stages for table_idx=3 (simulating a finished multi-turn session)
+    meta = ring.prepare_write_metadata(
+        table_indices_by_token=torch.tensor([3, 3, 3, 3], dtype=torch.long),
+        positions_by_token=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        stage_ids_by_token=torch.tensor([0, 1, 2, 3], dtype=torch.long),
+    )
+    ring.write_layer(layer_id=0, q=torch.ones((4, 4, 8), dtype=torch.float32), metadata=meta)
+    assert int(ring.size[3].sum().item()) == 4
+
+    reset_hidden_calls: list[int] = []
+    freed_tables: list[int] = []
+    freed_pages: list[int] = []
+    freed_rev: list[str | None] = []
+    sent_msgs: list = []
+
+    req = Req(
+        input_ids=torch.arange(16, dtype=torch.int32),
+        table_idx=3,
+        physical_cached_len=0,
+        output_len=1,
+        uid=1,
+        sampling_params=SamplingParams(max_tokens=1),
+        session_id="sess_prev",
+    )
+    req.complete_one()
+    sm = SessionManager(page_size=16)
+    sm.finish_request(req, drop_last_token=False)
+
+    fake_sched = SimpleNamespace(
+        session_manager=sm,
+        engine=SimpleNamespace(
+            query_ring=ring,
+            semseg_spans_enabled=True,
+            hidden_tap_enabled=False,
+            reset_decode_hidden=lambda tidx: reset_hidden_calls.append(tidx),
+        ),
+        table_manager=SimpleNamespace(free=lambda tidx: freed_tables.append(tidx)),
+        cache_manager=SimpleNamespace(free_req_pages=lambda r: freed_pages.append(r.table_idx)),
+        eviction_manager=SimpleNamespace(
+            free_session_reversible_state=lambda sid: freed_rev.append(sid)
+        ),
+        eos_token_id=0,
+        send_result=lambda msgs: sent_msgs.extend(msgs),
+    )
+    fake_sched._free_req_resources = lambda r: Scheduler._free_req_resources(fake_sched, r)
+
+    Scheduler._process_one_msg(fake_sched, CloseSessionBackendMsg(uid=99, session_id="sess_prev"))
+
+    assert int(ring.size[3].sum().item()) == 0, f"query_ring leaked after CloseSession: {ring.size[3]}"
+    assert reset_hidden_calls == [3], f"decode_hidden not reset: {reset_hidden_calls}"
+    assert freed_tables == [3] and freed_pages == [3]
+    assert freed_rev == ["sess_prev"]
+    assert len(sent_msgs) == 1
+    print("[PASS] test_close_session_resets_query_ring_and_decode_hidden")
+
+
 if __name__ == "__main__":
     test_plan_registration_and_hidden_tap_flags()
     test_cpu_only_span_tracker_parity()
@@ -330,4 +412,5 @@ if __name__ == "__main__":
     test_span_cap_prevents_mega_span_monopoly()
     test_a3_per_head_stageqmax()
     test_a3_sys_cpu_span_stamping_and_protection()
+    test_close_session_resets_query_ring_and_decode_hidden()
     print("ALL PAGE16 & SPAN TESTS PASSED")
